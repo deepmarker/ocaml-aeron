@@ -784,12 +784,12 @@ CAMLprim value bigstring_of_claim(value claim) {
 
 CAMLprim value ml_aeron_publication_try_claim(value pub, value len, value claim) {
   int64_t ret = aeron_publication_try_claim(Ptr_val(pub), Long_val(len), Data_abstract_val(claim));
-  return Long_val(ret);
+  return Val_long(ret);
 }
 
 CAMLprim value ml_aeron_excl_publication_try_claim(value pub, value len, value claim) {
   int64_t ret = aeron_exclusive_publication_try_claim(Ptr_val(pub), Long_val(len), Data_abstract_val(claim));
-  return Long_val(ret);
+  return Val_long(ret);
 }
 
 CAMLprim value ml_aeron_buffer_claim_commit(value claim) {
