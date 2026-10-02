@@ -21,10 +21,11 @@ let cb iobuf =
 
 let subscribe_direct ?driver_timeout prefix chan streamID =
   create ?driver_timeout prefix
-  >>=? fun (conn, errors) ->
+  >>=? fun (conn, events) ->
   don't_wait_for
-    (Pipe.iter_without_pushback errors ~f:(fun (_, err) ->
-       Lo.err (fun m -> m "%a" Error.pp err)));
+    (Pipe.iter_without_pushback events ~f:(fun e ->
+       Option.iter (Aeron_async.Event.to_error e) ~f:(fun err ->
+         Lo.err (fun m -> m "%a" Error.pp err))));
   let terminate = Ivar.create () in
   Signal.(handle terminating ~f:(fun _ -> Ivar.fill_if_empty terminate ()));
   Clock_ns.every
@@ -97,10 +98,11 @@ let subscribe =
 let publish driver_timeout dir channel streamID sz direct =
   let channel = Uri.of_string channel in
   create ?driver_timeout dir
-  >>=? fun (conn, errors) ->
+  >>=? fun (conn, events) ->
   don't_wait_for
-    (Pipe.iter_without_pushback errors ~f:(fun (_, err) ->
-       Lo.err (fun m -> m "%a" Error.pp err)));
+    (Pipe.iter_without_pushback events ~f:(fun e ->
+       Option.iter (Aeron_async.Event.to_error e) ~f:(fun err ->
+         Lo.err (fun m -> m "%a" Error.pp err))));
   let terminate = Ivar.create () in
   Clock_ns.every
     ~stop:(Ivar.read terminate)

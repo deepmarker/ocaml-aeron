@@ -406,8 +406,26 @@ let do_work_exn t =
   | _ -> ()
 ;;
 
-let get_error_pipe r =
-  let hdr = Bigstring.create 8 in
+module Event = struct
+  type t =
+    | Error of
+        { err : Err.t
+        ; msg : string
+        }
+    | Closed
+  [@@deriving sexp_of]
+
+  let to_error = function
+    | Error { err; msg } ->
+      Some (Error.create_s [%message "AeronError" ~(err : Err.t) ~(msg : string)])
+    | Closed -> None
+  ;;
+end
+
+(* Frames written by [write_frame] in aeron_stubs.c: be32 kind (0: error,
+   1: closed), be32 errcode, be32 message length, message bytes. *)
+let event_pipe r =
+  let hdr = Bigstring.create 12 in
   let hdrs = Bigsubstring.create hdr in
   let on_w w =
     let rec loop () =
@@ -415,8 +433,9 @@ let get_error_pipe r =
       >>= function
       | `Eof _ -> Deferred.unit
       | `Ok ->
-        let errcode = Bigstring.get_int32_be hdr ~pos:0 |> Err.of_int in
-        let len = Bigstring.get_int32_be hdr ~pos:4 in
+        let kind = Bigstring.get_int32_be hdr ~pos:0 in
+        let err = Bigstring.get_int32_be hdr ~pos:4 |> Err.of_int in
+        let len = Bigstring.get_int32_be hdr ~pos:8 in
         let bytes = Bytes.create len in
         let strs = Substring.create bytes in
         Reader.really_read_substring r strs
@@ -425,11 +444,12 @@ let get_error_pipe r =
            Pipe.close w;
            Deferred.unit
          | `Ok ->
-           let msg = Substring.to_string strs in
-           let err =
-             Error.create_s [%message "AeronError" ~err:(errcode : Err.t) ~(msg : string)]
+           let event : Event.t =
+             match kind with
+             | 1 -> Closed
+             | _ -> Error { err; msg = Substring.to_string strs }
            in
-           Pipe.write_if_open w (errcode, err) >>= loop)
+           Pipe.write_if_open w event >>= loop)
     in
     loop ()
   in
@@ -535,7 +555,7 @@ let create ?driver_timeout dir =
   let stop = Ivar.create () in
   let subs = Int64.Table.create () in
   let t = Fields.create ~ctx ~ba ~client ~pubs ~stop ~subs in
-  t, get_error_pipe (Reader.create r)
+  t, event_pipe (Reader.create r)
 ;;
 
 let is_closed { stop; _ } = Ivar.is_full stop
@@ -926,6 +946,29 @@ module Persistent = struct
      constructor of the same name. *)
   let raw_create = create
 
+  let on_event conn (event : Event.t) =
+    match event with
+    | Error { err = Driver_timeout | Client_timeout | Conductor_service_timeout; msg }
+      ->
+      (* Confirmed against a real driver: a driver/client/conductor timeout
+         reaches us here, not through [do_work_exn] -- the C client's own
+         timeout check sets an internal "terminating" flag and its work
+         loop goes quiet (returns 0, not -1) from then on, so [do_work_exn]
+         never raises for this. This pipe is the only place these show up. *)
+      Lo.err (fun m -> m "aeron: client fault, rebuilding client: %s" msg);
+      don't_wait_for (close conn)
+    | Error { err; msg } -> Lo.err (fun m -> m "aeron: %a: %s" Err.pp err msg)
+    | Closed when is_closed conn ->
+      (* Our own [close]: [stop] is filled before it frees the client,
+         whose conductor then reports the close. *)
+      Lo.debug (fun m -> m "aeron: client closed")
+    | Closed ->
+      (* The conductor closed the client without being asked, and without
+         a timeout reported above. *)
+      Lo.err (fun m -> m "aeron: client closed by its conductor, rebuilding client");
+      don't_wait_for (close conn)
+  ;;
+
   module Client = struct
     module Conn = struct
       type nonrec t = t
@@ -946,31 +989,9 @@ module Persistent = struct
       let connect dir =
         Lo.info (fun m -> m "aeron: connecting client at %s" dir);
         raw_create ?driver_timeout dir
-        >>|? fun (conn, errors) ->
+        >>|? fun (conn, events) ->
         Lo.info (fun m -> m "aeron: client connected");
-        don't_wait_for
-          (Pipe.iter_without_pushback errors ~f:(fun (errcode, err) ->
-             Lo.err (fun m -> m "%a" Error.pp err);
-             match errcode with
-             | Err.Driver_timeout | Client_timeout | Conductor_service_timeout ->
-               (* Confirmed against a real driver: a driver/client/conductor
-                  timeout reaches us here, not through [do_work_exn] --
-                  the C client's own timeout check sets an internal
-                  "terminating" flag and its work loop goes quiet (returns
-                  0, not -1) from then on, so [do_work_exn] never raises for
-                  this. This error pipe is the only place these show up. *)
-               Lo.err (fun m -> m "aeron: client fault, rebuilding client");
-               don't_wait_for (Conn.close conn)
-             | Client_closed ->
-               (* The conductor reported closing directly (see
-                  [aeron_on_close_client_t]/[forward_close]) rather than
-                  us having to infer it from a timeout code above. Covers
-                  both our own [Conn.close] tearing this client down --
-                  [Conn.close] is a no-op the second time, since [stop]
-                  is already full by then -- and a conductor death this
-                  pipe hasn't already reported some other way. *)
-               don't_wait_for (Conn.close conn)
-             | Buffer_full | Unknown _ -> ()));
+        don't_wait_for (Pipe.iter_without_pushback events ~f:(on_event conn));
         Clock_ns.every' ~stop:(Conn.close_finished conn) do_work_period (fun () ->
           match Result.try_with (fun () -> do_work_exn conn) with
           | Ok () -> Deferred.unit

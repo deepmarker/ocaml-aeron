@@ -32,23 +32,26 @@ static ssize_t write_all(int fd, const void *buffer, size_t length) {
     return length;
 }
 
-// Frames one (errcode, message) pair onto [fd] in the format
-// [Aeron_async.get_error_pipe] parses: a be32 errcode, a be32 message
-// length, then the message bytes. Shared by [forward_errors], which
-// forwards real [aeron_error_handler_t] codes, and [forward_close], which
-// reports the client closing under the reserved sentinel code [0] (see
-// [Aeron.Err.Client_closed] -- real Aeron codes are all >= 1000 in
-// magnitude, so 0 can never collide with one).
-static void write_frame(int fd, int errcode, const char *message) {
+// The two client callbacks that run on Aeron's conductor thread share one
+// pipe, each frame saying which it is (see [Aeron_async.Event]):
+//   be32 kind, be32 errcode, be32 message length, message bytes.
+// [FRAME_ERROR] carries an [aeron_error_handler_t] code and message;
+// [FRAME_CLOSED] is the [aeron_on_close_client_t] notification, which has
+// neither (errcode 0, empty message).
+enum { FRAME_ERROR = 0, FRAME_CLOSED = 1 };
+
+static void write_frame(int fd, int kind, int errcode, const char *message) {
     size_t message_len = strlen(message);
     if (message_len > UINT16_MAX) {
         message_len = UINT16_MAX;  // Limit message length
     }
 
+    uint32_t be_kind = htobe32(kind);
     uint32_t be_errcode = htobe32(errcode);
     uint32_t be_message_len = htobe32(message_len);
 
     // Write all parts with error checking
+    write_all(fd, &be_kind, sizeof(be_kind));
     write_all(fd, &be_errcode, sizeof(be_errcode));
     write_all(fd, &be_message_len, sizeof(be_message_len));
     write_all(fd, message, message_len);
@@ -57,19 +60,18 @@ static void write_frame(int fd, int errcode, const char *message) {
 static void forward_errors(void *clientd, int errcode, const char *message) {
     // How do I read a be 16 bits integer from clientd?
     int fd = be16toh(*(uint16_t *)clientd);
-    write_frame(fd, errcode, message);
+    write_frame(fd, FRAME_ERROR, errcode, message);
 }
 
 // Called by [aeron_client_t] from its own conductor thread when the client
 // is closing, whether that is us calling [aeron_close] or the conductor
-// giving up on its own (e.g. a driver timeout). Neither this nor
-// [forward_errors] above may touch the OCaml runtime -- the conductor
-// thread does not hold it -- hence the same raw fd + [write(2)] channel
-// used for errors, multiplexed onto the same frame format instead of a
-// second pipe.
+// giving up on its own (e.g. a driver timeout). Aeron reports this as a
+// notification, not an error. Neither this nor [forward_errors] above may
+// touch the OCaml runtime -- the conductor thread does not hold it -- hence
+// the same raw fd + [write(2)] channel, the frame's kind telling them apart.
 static void forward_close(void *clientd) {
     int fd = be16toh(*(uint16_t *)clientd);
-    write_frame(fd, 0, "");
+    write_frame(fd, FRAME_CLOSED, 0, "");
 }
 
 CAMLprim value ml_aeron_context_init(value ba) {

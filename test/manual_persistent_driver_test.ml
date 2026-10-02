@@ -104,6 +104,24 @@ let main dir () =
   wait_for_file (dir ^/ "cnc.dat")
   >>= fun () ->
   Lo.app (fun m -> m "driver up (pid %s)" (Pid.to_string (Process.pid driver1)));
+  Lo.app (fun m -> m "=== phase 0: our own close is reported as Closed, not an error ===");
+  Aeron_async.create ~driver_timeout dir
+  >>= fun created ->
+  let raw, events = Or_error.ok_exn created in
+  Aeron_async.close raw
+  >>= fun () ->
+  Clock_ns.with_timeout (Time_ns.Span.of_int_sec 5) (Pipe.read events)
+  >>= fun first ->
+  (match first with
+   | `Result (`Ok Aeron_async.Event.Closed) ->
+     Lo.app (fun m -> m "PASS: close reported as Event.Closed")
+   | `Result (`Ok e) ->
+     failwithf
+       "close: expected Event.Closed, got %s"
+       (Sexp.to_string_hum (Aeron_async.Event.sexp_of_t e))
+       ()
+   | `Result `Eof -> failwith "close: event pipe ended without Closed"
+   | `Timeout -> failwith "close: no event within 5s");
   let chan = Uri.of_string "aeron:ipc" in
   let streamID = 4200l in
   let client = Aeron_async.Persistent.Client.create ~driver_timeout dir in

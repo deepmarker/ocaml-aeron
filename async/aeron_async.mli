@@ -37,18 +37,36 @@ end
     the underlying check can block up to [timeout_ms] (default 1s). *)
 val is_driver_active : ?timeout_ms:int -> string -> bool Deferred.t
 
-(** [create aeron_dir] returns an aeron handle as well as an error pipe,
-    that must be processed. Errors carry the decoded [Err.t] alongside the
-    rendered [Error.t] because the two client-facing entry points disagree
-    on whether these codes are signed (see the comment on [Err.of_int]):
-    [do_work_exn] and this pipe are the only two places a caller can
-    distinguish a client-fatal condition (driver/client/conductor timeout)
-    from a merely transient one (a full command buffer) without parsing the
-    message text. *)
+(** What the client's conductor thread reports, from Aeron's two client
+    callbacks. *)
+module Event : sig
+  type t =
+    | Error of
+        { err : Err.t
+        ; msg : string
+        }
+    (** [aeron_error_handler_t]. [err] is decoded because the two
+        client-facing entry points disagree on whether these codes are
+        signed (see the comment on [Err.of_int]): [do_work_exn] and this are
+        the only two places a caller can tell a client-fatal condition
+        (driver/client/conductor timeout) from a transient one (a full
+        command buffer) without parsing [msg]. *)
+    | Closed
+    (** [aeron_on_close_client_t]: the client is closing, because {!close}
+        was called or because its conductor gave up. A notification, not an
+        error: {!is_closed} says which. *)
+  [@@deriving sexp_of]
+
+  (** The event as an [Error.t], or [None] for [Closed]. *)
+  val to_error : t -> Error.t option
+end
+
+(** [create aeron_dir] returns an aeron handle and the pipe of its
+    conductor's {!Event}s, which must be consumed. *)
 val create
   :  ?driver_timeout:Time_ns.Span.t
   -> string
-  -> (t * (Err.t * Error.t) Pipe.Reader.t) Deferred.Or_error.t
+  -> (t * Event.t Pipe.Reader.t) Deferred.Or_error.t
 
 include Persistent_connection_kernel.Closable with type t := t
 
