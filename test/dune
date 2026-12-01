@@ -1,7 +1,7 @@
 (test
  (name aeron)
  (modules aeron)
- (libraries aeron))
+ (libraries))
 
 (test
  (name aeron_async_test)
