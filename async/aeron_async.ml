@@ -636,9 +636,6 @@ module Poller = struct
   let entries : entry list ref = ref []
 
   (* Aeron subscriptions, polled together by [Subscription.poll_many].
-     [subs] is what C walks and [entries] what OCaml calls back, index for
-     index. Both are replaced whole rather than mutated, so a pass keeps the
-     pair it started with whatever registers or retires under it.
      [on_poll] only runs for a subscription the call reported. *)
   module Batch = struct
     type entry =
@@ -652,14 +649,43 @@ module Poller = struct
       ; mutable alive : bool
       }
 
+    (* Every registered subscription. *)
     let entries : entry array ref = ref [||]
+
+    (* The ones a pass polls: those with an image, or closing. A process can
+       subscribe to hundreds of streams of which a handful have a publisher --
+       the rftp bridge, one per venue, transport and DBN schema -- and polling
+       the rest every pass was most of its cycles. So the others are only
+       asked, every [scan_period], whether that has changed. [polled] is what
+       OCaml calls back and [subs] what C walks, index for index. All are
+       replaced whole rather than mutated, so a pass keeps what it started
+       with whatever registers or retires under it. *)
+    let polled : entry array ref = ref [||]
     let subs : Subscription.t array ref = ref [||]
     let ready = ref (Subscription.create_ready 0)
 
+    (* How long a stream's first publisher can wait to be noticed. Nothing is
+       lost meanwhile: the image holds what it publishes. *)
+    let scan_period = Time_ns.Span.of_int_ms 100
+    let scanned = ref Time_ns.epoch
+
     let set es =
       entries := es;
-      subs := Array.map es ~f:(fun e -> e.sub);
-      ready := Subscription.create_ready (Array.length es)
+      ready := Subscription.create_ready (Array.length es);
+      (* Make the next pass scan, so what [polled] holds is never stale. *)
+      scanned := Time_ns.epoch
+    ;;
+
+    let scan_if_due () =
+      let now = Scheduler.cycle_start_ns () in
+      let since = Time_ns.diff now !scanned in
+      (* A negative [since] is the clock stepping back: scan, rather than wait
+         for it to catch up. *)
+      if Time_ns.Span.( >= ) since scan_period || Time_ns.Span.( < ) since Time_ns.Span.zero
+      then (
+        scanned := now;
+        polled := Array.filter !entries ~f:(fun e -> e.alive && Subscription.wants_poll e.sub);
+        subs := Array.map !polled ~f:(fun e -> e.sub))
     ;;
 
     let add e = set (Array.append !entries [| e |])
@@ -690,7 +716,8 @@ module Poller = struct
     (* Whether any subscription retired, and whether any drained its full
        budget -- meaning there is more waiting for it right now. *)
     let pass () =
-      let entries = !entries
+      scan_if_due ();
+      let entries = !polled
       and subs = !subs
       and ready = !ready in
       let n = Subscription.poll_many subs (Array.length subs) ready in

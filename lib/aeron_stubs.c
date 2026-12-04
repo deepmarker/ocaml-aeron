@@ -521,6 +521,15 @@ CAMLprim value ml_aeron_subscription_is_connected(value ba) {
     return(Val_bool(aeron_subscription_is_connected(sub->sub)));
 }
 
+// Whether a poll has anything to do here: an image to read, or a closing (or
+// an error) to report. Asking for the image count also acknowledges the image
+// list, as a poll would, so a subscription that is skipped while it has none
+// still lets the conductor reclaim the lists it replaced.
+CAMLprim value ml_aeron_subscription_wants_poll(value ba) {
+    struct ml_aeron_sub *sub = Caml_ba_data_val(ba);
+    return Val_bool(sub->closed || aeron_subscription_image_count(sub->sub) != 0);
+}
+
 // Correlation IDs distinguish images even when a session ID is reused.
 // Take/release each image reference before allocating its boxed OCaml ID.
 CAMLprim value ml_aeron_subscription_image_ids(value ba) {

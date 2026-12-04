@@ -93,6 +93,79 @@ let wait_for_message ~timeout received =
   retry ~timeout ~what:"message delivered" (fun () -> return (Queue.dequeue received))
 ;;
 
+(* A subscription with no publisher is not polled, only looked at now and then:
+   a publisher that comes late, leaves, and is replaced must each time be picked
+   up, and closing a subscription nobody ever published to must still end. *)
+let check_publishers_come_and_go dir =
+  let chan = Uri.of_string "aeron:ipc" in
+  let streamID = 4300l in
+  let received = Queue.create () in
+  (* A raw client only makes progress while its owner drives it. *)
+  let connect () =
+    Aeron_async.create ~driver_timeout dir
+    >>| Or_error.ok_exn
+    >>| fun (client, (_ : Aeron_async.Event.t Pipe.Reader.t)) ->
+    let closing = Ivar.create () in
+    Clock_ns.every ~stop:(Ivar.read closing) (Time_ns.Span.of_int_ms 1) (fun () ->
+      Aeron_async.do_work_exn client);
+    let close () =
+      Ivar.fill_exn closing ();
+      Aeron_async.close client
+    in
+    client, close
+  in
+  let on_msg buf = Queue.enqueue received (Iobuf.to_string buf) in
+  let publish_once msg =
+    connect ()
+    >>= fun (client, close) ->
+    Aeron_async.add_exclusive_publication
+      client
+      chan
+      ~streamID
+      (Aeron_async.Encoder.alloc Bigstring.of_string)
+    >>| Or_error.ok_exn
+    >>= fun (pub, _) ->
+    retry ~what:(sprintf "offer %s" msg) (fun () ->
+      Aeron_async.offer client pub msg
+      >>| function
+      | Ok (Ok (_ : int)) -> Some ()
+      | Ok (Error _) | Error _ -> None)
+    >>= fun () ->
+    wait_for_message ~timeout:(Time_ns.Span.of_int_sec 15) received
+    >>= fun got ->
+    if not (String.equal got msg) then failwithf "expected %s, got %s" msg got ();
+    Lo.app (fun m -> m "PASS: %s delivered" msg);
+    close ()
+  in
+  connect ()
+  >>= fun (subscriber, close_subscriber) ->
+  Aeron_async.add_subscription subscriber chan ~streamID on_msg
+  >>| Or_error.ok_exn
+  >>= fun (sub, _) ->
+  Aeron_async.add_subscription subscriber chan ~streamID:4301l ignore
+  >>| Or_error.ok_exn
+  >>= fun (silent, _) ->
+  Clock_ns.after (Time_ns.Span.of_int_ms 500)
+  >>= fun () ->
+  publish_once "late publisher"
+  >>= fun () ->
+  (* Past the driver's publication linger, so the first image is gone. *)
+  Clock_ns.after (Time_ns.Span.of_int_sec 8)
+  >>= fun () ->
+  if Aeron_async.is_connected sub then failwith "the first publisher never went away";
+  publish_once "replacement publisher"
+  >>= fun () ->
+  Clock_ns.with_timeout
+    (Time_ns.Span.of_int_sec 10)
+    (Aeron_async.close_subscription subscriber silent
+     >>= fun () -> Aeron_async.close_subscription subscriber sub)
+  >>= function
+  | `Timeout -> failwith "closing subscriptions did not end"
+  | `Result () ->
+    Lo.app (fun m -> m "PASS: subscriptions closed");
+    close_subscriber ()
+;;
+
 let main dir () =
   Core_unix.mkdir_p dir;
   let received = Queue.create () in
@@ -122,6 +195,9 @@ let main dir () =
        ()
    | `Result `Eof -> failwith "close: event pipe ended without Closed"
    | `Timeout -> failwith "close: no event within 5s");
+  Lo.app (fun m -> m "=== phase 0b: publishers coming and going ===");
+  check_publishers_come_and_go dir
+  >>= fun () ->
   let chan = Uri.of_string "aeron:ipc" in
   let streamID = 4200l in
   let client = Aeron_async.Persistent.Client.create ~driver_timeout dir in

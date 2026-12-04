@@ -152,6 +152,11 @@ module Subscription : sig
   val is_closed : t -> bool
   val is_connected : t -> bool
 
+  (** Whether polling [t] could report anything: it has an image, or it is
+      {!closing}. Cheaper than a poll, and false for a stream nobody
+      publishes. *)
+  val wants_poll : t -> bool
+
   (** Currently available image correlation IDs. Empty on a closing subscription. *)
   val image_ids : t -> int64 array
 
