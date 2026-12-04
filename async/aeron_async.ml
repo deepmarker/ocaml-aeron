@@ -400,10 +400,23 @@ exception
     ; msg : string
     }
 
+(* How many duty cycles one call runs at most, so that a conductor that never
+   runs out of work cannot hold the scheduler. *)
+let max_duty_cycles = 1024
+
+(* Aeron's contract for an agent invoker: call again at once while the call
+   reports work, and only then wait. One duty cycle takes one answer from the
+   driver, so a single cycle per period makes the period the rate at which
+   subscriptions and publications can be set up: at 10 ms, 96 of 248 were
+   added before the 5 s deadline. *)
 let do_work_exn t =
-  match main_do_work t.client with
-  | -1 -> raise (WorkError { err = errcode (); msg = errmsg () })
-  | _ -> ()
+  let rec drain cycles =
+    match main_do_work t.client with
+    | -1 -> raise (WorkError { err = errcode (); msg = errmsg () })
+    | 0 -> ()
+    | _ -> if cycles > 1 then drain (cycles - 1)
+  in
+  drain max_duty_cycles
 ;;
 
 module Event = struct

@@ -81,10 +81,10 @@ exception
     ; msg : string
     }
 
-(** [do_work_exn t] instructs the Aeron scheduler to perform one unit
-    of work. Can raise [WorkError]. Needs to be called as often as you
-    want the Aeron scheduler to advance (speed-performance
-    tradeoff) *)
+(** [do_work_exn t] runs the client's conductor until it has no work left (or
+    for a bounded number of duty cycles). Can raise [WorkError]. Call it
+    periodically: the period bounds how long the driver's answers wait, not how
+    many are taken. *)
 val do_work_exn : t -> unit
 
 (** When the functions below get used with a closed [t], they will
