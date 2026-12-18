@@ -39,6 +39,54 @@ end
 let poll_period = Time_ns.Span.of_int_ms 1
 let default_op_timeout = Time_ns.Span.of_int_sec 5
 
+(* How often a client's conductor is called.
+
+   Its work is of two kinds. An answer from the driver to what the client asked
+   -- an add, a close -- is in shared memory with no descriptor behind it, so it
+   is found only by calling the conductor, and the caller is waiting for it. The
+   rest is the conductor's housekeeping, which it does on its own clock: it
+   ignores a call that comes less than its idle sleep (16 ms) after the last
+   service, and what it checks (a keepalive to the driver every 500 ms, resources
+   lingering for 3 s, a driver silent for 10 s) is measured in hundreds of
+   milliseconds or more.
+
+   A client that publishes and is otherwise idle therefore gained nothing from
+   being called every millisecond, and paid for it: an Async wakeup is about
+   35 us of scheduler work on the board that runs the workers, so a thousand a
+   second were a thirtieth of a core spent finding out that nothing had
+   arrived. So the pace follows the need: [busy] while the last call did work or
+   something is waiting for the driver, [idle] otherwise, and an operation that
+   starts while the pump sleeps wakes it at once. *)
+module Pump = struct
+  let waiting = ref 0
+  let wake = ref (Ivar.create ())
+
+  let begin_wait () =
+    incr waiting;
+    if not (Ivar.is_full !wake) then Ivar.fill_exn !wake ()
+  ;;
+
+  let end_wait () = decr waiting
+
+  (* [work ()] calls the conductor and says whether it found anything to do.
+     Returns when [stop] is determined. *)
+  let run ~busy ~idle ~stop work =
+    let rec loop () =
+      if Deferred.is_determined stop
+      then Deferred.unit
+      else
+        work ()
+        >>= fun worked ->
+        if worked || !waiting > 0
+        then Clock_ns.after busy >>= loop
+        else (
+          if Ivar.is_full !wake then wake := Ivar.create ();
+          Deferred.any_unit [ Clock_ns.after idle; Ivar.read !wake; stop ] >>= loop)
+    in
+    loop ()
+  ;;
+end
+
 let poll_until ?(timeout = default_op_timeout) ~what f =
   let deadline = Time_ns.add (Time_ns.now ()) timeout in
   let rec loop () =
@@ -52,7 +100,10 @@ let poll_until ?(timeout = default_op_timeout) ~what f =
             ~(timeout : Time_ns.Span.t)]
     | None -> Clock_ns.after poll_period >>= loop
   in
-  loop ()
+  Pump.begin_wait ();
+  Monitor.protect (fun () -> loop ()) ~finally:(fun () ->
+    Pump.end_wait ();
+    Deferred.unit)
 ;;
 
 module type S = sig
@@ -400,6 +451,10 @@ exception
     ; msg : string
     }
 
+(* The longest the conductor may go uncalled, far inside its service timeout (10 s
+   by default, which ends the client when exceeded). *)
+let max_idle_period = Time_ns.Span.of_int_sec 1
+
 (* How many duty cycles one call runs at most, so that a conductor that never
    runs out of work cannot hold the scheduler. *)
 let max_duty_cycles = 1024
@@ -409,15 +464,23 @@ let max_duty_cycles = 1024
    driver, so a single cycle per period makes the period the rate at which
    subscriptions and publications can be set up: at 10 ms, 96 of 248 were
    added before the 5 s deadline. *)
-let do_work_exn t =
+let do_work t =
   let rec drain cycles =
     match main_do_work t.client with
     | -1 -> raise (WorkError { err = errcode (); msg = errmsg () })
     | 0 -> ()
     | _ -> if cycles > 1 then drain (cycles - 1)
   in
-  drain max_duty_cycles
+  (* Whether the first cycle found work: what the pump paces itself by. *)
+  match main_do_work t.client with
+  | -1 -> raise (WorkError { err = errcode (); msg = errmsg () })
+  | 0 -> false
+  | _ ->
+    drain (max_duty_cycles - 1);
+    true
 ;;
+
+let do_work_exn t = ignore (do_work t : bool)
 
 module Event = struct
   type t =
@@ -1025,19 +1088,35 @@ module Persistent = struct
       type t = string [@@deriving sexp_of, equal]
     end
 
-    let create ?driver_timeout ?(do_work_period = Time_ns.Span.of_int_ms 1) dir =
+    let create ?driver_timeout ?(do_work_period = Time_ns.Span.of_int_ms 1) ?idle_period dir =
       let connect dir =
         Lo.info (fun m -> m "aeron: connecting client at %s" dir);
         raw_create ?driver_timeout dir
         >>|? fun (conn, events) ->
         Lo.info (fun m -> m "aeron: client connected");
         don't_wait_for (Pipe.iter_without_pushback events ~f:(on_event conn));
-        Clock_ns.every' ~stop:(Conn.close_finished conn) do_work_period (fun () ->
-          match Result.try_with (fun () -> do_work_exn conn) with
-          | Ok () -> Deferred.unit
-          | Error exn ->
-            Lo.err (fun m -> m "aeron: client fault, rebuilding client: %a" Exn.pp exn);
-            Conn.close conn);
+        let fault exn =
+          Lo.err (fun m -> m "aeron: client fault, rebuilding client: %a" Exn.pp exn);
+          Conn.close conn >>| fun () -> false
+        in
+        (match idle_period with
+         | None ->
+           Clock_ns.every' ~stop:(Conn.close_finished conn) do_work_period (fun () ->
+             match Result.try_with (fun () -> do_work_exn conn) with
+             | Ok () -> Deferred.unit
+             | Error exn -> fault exn >>| ignore)
+         | Some idle ->
+           let work () =
+             match Result.try_with (fun () -> do_work conn) with
+             | Ok worked -> return worked
+             | Error exn -> fault exn
+           in
+           don't_wait_for
+             (Pump.run
+                ~busy:do_work_period
+                ~idle:(Time_ns.Span.min idle max_idle_period)
+                ~stop:(Conn.close_finished conn)
+                work));
         conn
       in
       M.create

@@ -146,6 +146,108 @@ let test_finished_is_dropped () =
   check bool "the other kept going" true (!live > 2)
 ;;
 
+(* The conductor pump: how often a client's conductor is called. [after_ms] is
+   the helper above. *)
+
+let pump ?(stop = Ivar.create ()) ~busy ~idle work =
+  don't_wait_for
+    (Aeron_async.Pump.run ~busy:(span busy) ~idle:(span idle) ~stop:(Ivar.read stop) work);
+  stop
+;;
+
+let test_pump_idles_when_there_is_nothing_to_do () =
+  let calls = ref 0 in
+  let stop =
+    pump ~busy:1 ~idle:50 (fun () ->
+      incr calls;
+      return false)
+  in
+  after_ms 330
+  >>| fun () ->
+  Ivar.fill_exn stop ();
+  check bool "about once per idle period, not once per millisecond" true
+    (!calls >= 3 && !calls <= 10)
+;;
+
+let test_pump_keeps_pace_while_there_is_work () =
+  let calls = ref 0 in
+  let stop =
+    pump ~busy:1 ~idle:50 (fun () ->
+      incr calls;
+      return true)
+  in
+  after_ms 200
+  >>| fun () ->
+  Ivar.fill_exn stop ();
+  check bool "called about every millisecond" true (!calls > 60)
+;;
+
+let test_pump_follows_the_work () =
+  let calls = ref 0 in
+  let stop =
+    pump ~busy:1 ~idle:50 (fun () ->
+      incr calls;
+      return (!calls <= 40))
+  in
+  after_ms 400
+  >>| fun () ->
+  Ivar.fill_exn stop ();
+  (* 40 busy calls, then the idle pace for what is left of the 400 ms. *)
+  check bool "busy, then idle" true (!calls >= 43 && !calls <= 60)
+;;
+
+let test_pump_wakes_for_an_operation () =
+  let calls = ref 0 in
+  let stop =
+    pump ~busy:1 ~idle:1_000 (fun () ->
+      incr calls;
+      return false)
+  in
+  after_ms 50
+  >>= fun () ->
+  let asleep = !calls in
+  Aeron_async.Pump.begin_wait ();
+  after_ms 50
+  >>| fun () ->
+  Aeron_async.Pump.end_wait ();
+  Ivar.fill_exn stop ();
+  check bool "asleep until then" true (asleep <= 2);
+  check bool "called at once, and at the busy pace while it waits" true (!calls - asleep > 20)
+;;
+
+let test_poll_until_is_an_operation () =
+  let calls = ref 0 in
+  let stop =
+    pump ~busy:1 ~idle:1_000 (fun () ->
+      incr calls;
+      return false)
+  in
+  after_ms 30
+  >>= fun () ->
+  let before = !calls in
+  Aeron_async.poll_until ~timeout:(span 100) ~what:"never" (fun () -> None)
+  >>| fun (_ : unit Or_error.t) ->
+  Ivar.fill_exn stop ();
+  check bool "the wait woke the pump" true (!calls - before > 20)
+;;
+
+let test_pump_stops () =
+  let calls = ref 0 in
+  let stop =
+    pump ~busy:1 ~idle:10 (fun () ->
+      incr calls;
+      return true)
+  in
+  after_ms 30
+  >>= fun () ->
+  Ivar.fill_exn stop ();
+  after_ms 20
+  >>= fun () ->
+  let at_stop = !calls in
+  after_ms 50
+  >>| fun () -> check int "no call after the stop" at_stop !calls
+;;
+
 let () =
   Async.Thread_safe.block_on_async_exn (fun () ->
     run
@@ -165,6 +267,16 @@ let () =
               test_never_polls_faster_than_its_period
           ; test_case "registrants share one loop" `Quick test_registrants_share_one_loop
           ; test_case "a finished subscription is dropped" `Quick test_finished_is_dropped
+          ] )
+      ; ( "conductor pump"
+        , [ test_case "idles when there is nothing to do" `Quick
+              test_pump_idles_when_there_is_nothing_to_do
+          ; test_case "keeps pace while there is work" `Quick
+              test_pump_keeps_pace_while_there_is_work
+          ; test_case "follows the work" `Quick test_pump_follows_the_work
+          ; test_case "wakes for an operation" `Quick test_pump_wakes_for_an_operation
+          ; test_case "poll_until is an operation" `Quick test_poll_until_is_an_operation
+          ; test_case "stops" `Quick test_pump_stops
           ] )
       ])
 ;;

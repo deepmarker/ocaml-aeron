@@ -87,6 +87,29 @@ exception
     many are taken. *)
 val do_work_exn : t -> unit
 
+(** {!do_work_exn}, saying whether the conductor found anything to do. *)
+val do_work : t -> bool
+
+(** The pacing of a client's conductor calls. Exposed for its tests. *)
+module Pump : sig
+  (** An operation that waits for the driver's answer ({!poll_until} is one) is
+      in progress between these: while any is, the conductor is called at the
+      busy pace, and the first one wakes a sleeping pump. *)
+  val begin_wait : unit -> unit
+
+  val end_wait : unit -> unit
+
+  (** [run ~busy ~idle ~stop work] calls [work], which says whether it did
+      anything, then sleeps [busy] if it did or an operation is waiting and
+      [idle] (or until one starts) if not, until [stop] is determined. *)
+  val run
+    :  busy:Time_ns.Span.t
+    -> idle:Time_ns.Span.t
+    -> stop:unit Deferred.t
+    -> (unit -> bool Deferred.t)
+    -> unit Deferred.t
+end
+
 (** When the functions below get used with a closed [t], they will
     raise an exception. *)
 
@@ -244,6 +267,15 @@ module Persistent : sig
     val create
       :  ?driver_timeout:Time_ns.Span.t
       -> ?do_work_period:Time_ns.Span.t (** default 1ms, as [do_work_exn] asks for. *)
+      -> ?idle_period:Time_ns.Span.t
+      (** Without it the conductor is called every [do_work_period], always. With
+          it, every [do_work_period] only while the last call found work or an
+          add or a close is waiting for the driver, and every [idle_period]
+          (at most 1 s) otherwise. A client that publishes and is otherwise
+          idle has nothing to find at 1 ms: 50 ms costs it a twentieth of the
+          wakeups, and an operation that starts meanwhile wakes the pump at
+          once. A client that subscribes learns of an image by the same call,
+          so it sees one up to [idle_period] late. *)
       -> string
       -> t
 
