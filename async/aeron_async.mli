@@ -192,6 +192,16 @@ val offer
   -> 'a
   -> (int, OfferError.t) result Deferred.Or_error.t
 
+(** Non-blocking synchronous offer on the publication's current live handle,
+    without touching Async's scheduler or timing wheel. Returns [None] while
+    there is no live handle (reconnecting), and [Some res] otherwise. *)
+val offer_now
+  :  ('a, [ `Alloc ]) publication
+  -> ?pos:int
+  -> ?len:int
+  -> 'a
+  -> (int, OfferError.t) result option
+
 (** Non-blocking: [None] while the publication's persistent connection has
     no live handle yet (still retrying); [Some b] once it does. Meant for
     diagnosing a stall reported by [offer_bounded], not as a substitute for
@@ -303,6 +313,15 @@ module Persistent : sig
     -> (('a, 'b) publication * pub_consts) Deferred.Or_error.t
 
   val offer : ('a, _) publication -> 'a -> (int, OfferError.t) result Deferred.Or_error.t
+
+  (** Non-blocking synchronous offer on the publication's current live handle.
+      Returns [None] while reconnecting, [Some res] otherwise. *)
+  val offer_now
+    :  ('a, [ `Alloc ]) publication
+    -> ?pos:int
+    -> ?len:int
+    -> 'a
+    -> (int, OfferError.t) result option
 
   (** See [offer_bounded] above -- no owning [t] to check here, since
       these publications aren't tied to a single client. *)
