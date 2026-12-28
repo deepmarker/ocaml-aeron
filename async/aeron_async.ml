@@ -269,6 +269,12 @@ module MkPublication (S : S) = struct
     PPub.connected_or_failed_to_connect pub >>|? fun x -> S.offer x ?pos ?len s
   ;;
 
+  let offer_now { pub; _ } ?pos ?len s =
+    match PPub.current_connection pub with
+    | None -> None
+    | Some x -> Some (S.offer x ?pos ?len s)
+  ;;
+
   let tryclaim { pub; _ } i claim =
     PPub.connected_or_failed_to_connect pub >>|? fun x -> S.tryclaim x i claim
   ;;
@@ -384,6 +390,21 @@ let offer_pub
   | Exclusive ({ encode = Alloc f; _ } as pub) -> Exclusive.offer pub (f msg)
   | Exclusive ({ encode = Direct { sizer; f; claim }; _ } as pub) ->
     Exclusive.handle_direct pub sizer f claim msg
+;;
+
+let offer_now
+  : type a.
+    (a, [ `Alloc ]) publication
+    -> ?pos:int
+    -> ?len:int
+    -> a
+    -> (int, OfferError.t) result option
+  =
+  fun pub ?pos ?len msg ->
+  match pub with
+  | Concurrent ({ encode = Alloc f; _ } as pub) ->
+    Concurrent.offer_now pub ?pos ?len (f msg)
+  | Exclusive ({ encode = Alloc f; _ } as pub) -> Exclusive.offer_now pub ?pos ?len (f msg)
 ;;
 
 (* Mirrors [offer_pub], but through [offer_or_abandon]/[handle_direct_or_abandon]
@@ -1160,6 +1181,7 @@ module Persistent = struct
   ;;
 
   let offer = offer_pub
+  let offer_now = offer_now
   let offer_bounded = offer_bounded_pub
 
   (* Subscriptions: no [S]-shaped module exists for these upstream, so wrap
