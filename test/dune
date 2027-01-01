@@ -20,3 +20,8 @@
  (preprocess
   (pps ppx_jane))
  (libraries core core_unix async aeron aeron_async logs))
+
+(test
+ (name channel_test)
+ (modules channel_test)
+ (libraries aeron uri))

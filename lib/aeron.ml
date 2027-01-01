@@ -108,6 +108,10 @@ external errcode : unit -> int = "ml_aeron_errcode" [@@noalloc]
 
 let errcode () = Err.of_int (errcode ())
 
+(* [Uri.to_string] writes the [|] between a channel's parameters as [%7C], and Aeron
+   decodes nothing. *)
+let channel_of_uri uri = Uri.pct_decode (Uri.to_string uri)
+
 external close : t -> unit = "ml_aeron_close"
 
 (* Checks [dirname] for a live media driver's cnc.dat heartbeat without
@@ -305,7 +309,7 @@ module Subscription = struct
     | _ -> assert false
   ;;
 
-  let add client uri stream_id = add client (Uri.to_string uri) stream_id
+  let add client uri stream_id = add client (channel_of_uri uri) stream_id
 
   external close : Bigstringaf.t -> unit = "ml_aeron_subscription_close"
 
@@ -396,7 +400,7 @@ module Publication = struct
   external add : conn -> string -> int32 -> add = "ml_aeron_async_add_publication"
   external add_poll : add -> t option = "ml_aeron_async_add_publication_poll"
 
-  let add client uri stream_id = add client (Uri.to_string uri) stream_id
+  let add client uri stream_id = add client (channel_of_uri uri) stream_id
 
   external close : t -> unit = "ml_aeron_publication_close"
   external is_closed : t -> bool = "ml_aeron_publication_is_closed" [@@noalloc]
@@ -421,7 +425,7 @@ module ExclusivePublication = struct
   external add : conn -> string -> int32 -> add = "ml_aeron_async_add_excl_publication"
   external add_poll : add -> t option = "ml_aeron_async_add_excl_publication_poll"
 
-  let add client uri stream_id = add client (Uri.to_string uri) stream_id
+  let add client uri stream_id = add client (channel_of_uri uri) stream_id
 
   external close : t -> unit = "ml_aeron_excl_publication_close"
   external is_closed : t -> bool = "ml_aeron_excl_publication_is_closed" [@@noalloc]

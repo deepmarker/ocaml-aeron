@@ -34,6 +34,11 @@ val errmsg : unit -> string
 val errcode : unit -> Err.t
 val close : t -> unit
 
+(** The text of a channel as Aeron reads it:
+    [aeron:udp?endpoint=127.0.0.1:40130|term-length=8m]. Publications and subscriptions
+    are added with it. *)
+val channel_of_uri : Uri.t -> string
+
 (** [is_driver_active dirname timeout_ms] checks [dirname] for a live media
     driver's cnc.dat heartbeat without opening a client against it -- e.g.
     to back off a reconnect loop before attempting [init_exn], or for a
